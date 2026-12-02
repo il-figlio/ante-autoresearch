@@ -55,23 +55,50 @@ class Base(unittest.TestCase):
 
 
 class LoopTests(Base):
+    def use_fixed_cost(self):
+        # Deterministic metric: measure.sh reports the number in cost.txt (in scope), so verdict tests don't
+        # depend on wall-clock noise. checks.sh still verifies wordfreq.py.
+        self.write("cost.txt", "100\n")
+        self.write(".auto/measure.sh", '#!/bin/bash\nset -euo pipefail\necho "METRIC total_ms=$(cat cost.txt)"\n')
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "fixed-cost measure")
+
     def test_full_cycle(self):
+        self.use_fixed_cost()
         self.assertIn("autoresearch/demo-", self.start())
-        self.assertIn("KEEP", self.call("run_experiment", description="baseline")[1])
+        self.assertIn("#1 KEEP", self.call("run_experiment", description="baseline")[1])
         self.write("wordfreq.py", FAST)
+        self.write("cost.txt", "50\n")
         self.assertIn("#2 KEEP", self.call("run_experiment", description="counter")[1])
         self.assertIn("#3 DISCARD", self.call("run_experiment", description="no change")[1])
+        self.write("cost.txt", "49.9\n")  # 0.2% better: inside the 2% noise threshold
+        self.assertIn("#4 DISCARD", self.call("run_experiment", description="tiny")[1])
+        self.assertEqual(open(os.path.join(self.repo, "cost.txt")).read(), "50\n")
         self.write("wordfreq.py", FAST.replace("[:k]", "[:k - 1]"))
+        self.write("cost.txt", "10\n")
         self.write("scratch.txt", "agent leftover")
         self.assertIn("CHECKS_FAILED", self.call("run_experiment", description="broken")[1])
         self.assertEqual(open(os.path.join(self.repo, "wordfreq.py")).read(), FAST)
         self.assertFalse(os.path.exists(os.path.join(self.repo, "scratch.txt")))
-        self.write("wordfreq.py", "def top_words(:\n")
-        self.assertIn("CRASH", self.call("run_experiment", description="syntax error")[1])
-        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.write("cost.txt", "not a number\n")
+        self.assertIn("FORMAT ERROR", self.call("run_experiment", description="bad metric")[1])
+        # A format error logs nothing and leaves the edit in place for the agent to fix.
+        self.assertEqual(git(self.repo, "status", "--porcelain"), " M cost.txt\n")
+        self.write("cost.txt", "50\n")
+        self.assertIn("#6 KEEP", self.call("run_experiment", description="tie", keep_on_tie=True)[1])
         log = git(self.repo, "log", "--format=%s")
         self.assertIn("autoresearch #2 keep: counter", log)
-        self.assertIn("autoresearch #4 checks_failed: broken", log)
+        self.assertIn("autoresearch #5 checks_failed: broken", log)
+
+    def test_real_benchmark_smoke(self):
+        # The demo's timing benchmark end to end; only the big, noise-proof speedup is asserted.
+        self.start()
+        self.assertIn("#1 KEEP", self.call("run_experiment", description="baseline")[1])
+        self.write("wordfreq.py", FAST)
+        self.assertIn("#2 KEEP", self.call("run_experiment", description="counter")[1])
+        self.write("wordfreq.py", "def top_words(:\n")
+        self.assertIn("#3 CRASH", self.call("run_experiment", description="syntax error")[1])
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
 
     def test_locked_files_refuse(self):
         self.start()
